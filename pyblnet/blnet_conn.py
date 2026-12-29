@@ -11,6 +11,8 @@ https://github.com/berwinter/uvr1611/blob/master/lib/backend/blnet-connection.in
 from builtins import str, int
 from socket import socket, getaddrinfo, SOCK_STREAM, IPPROTO_TCP, SO_LINGER, SOL_SOCKET
 import struct
+from functools import wraps
+from threading import RLock
 from time import sleep
 from datetime import datetime
 
@@ -30,6 +32,21 @@ WAIT_TIME = 0xBA
 MAX_RETRYS = 10
 DATASET_SIZE = 61
 LATEST_SIZE = 56
+# Seconds to wait for the BL-Net before a connection attempt or answer fails
+TIMEOUT = 30
+
+
+def _exclusive(method):
+    """
+    Only let one thread at a time talk to the BL-Net, they share one socket
+    """
+
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
 
 
 class BLNETDirect(object):
@@ -41,12 +58,13 @@ class BLNETDirect(object):
     www.haus-terra.at/heizung/download/Schnittstelle/Schnittstelle_PC_Bootloader.pdf
     """
 
-    def __init__(self, address, port=40000, reset=False):
+    def __init__(self, address, port=40000, reset=False, timeout=TIMEOUT):
         """
         Constructor
         @param address: string, Address of the BL-Net device
         @param port: integer, Port of the bl-net device for connection
         @param reset: boolean, delete data on BL-Net after data receive
+        @param timeout: number, seconds to wait for connection and answers
         """
         assert isinstance(address, str)
         assert isinstance(port, int)
@@ -54,12 +72,15 @@ class BLNETDirect(object):
         self.address = address
         self.port = port
         self.reset = reset
+        self.timeout = timeout
+        self._lock = RLock()
         self._mode = None
         self._socket = None
         self._count = None
         self._can_frames = None
         self._check_mode()
 
+    @_exclusive
     def get_count(self, max_retries=MAX_RETRYS):
         """
         Get the number of datasets in the bootloader memory
@@ -133,6 +154,7 @@ class BLNETDirect(object):
             self._disconnect()
             raise ConnectionError("Could not retreive count")
 
+    @_exclusive
     def _get_data(self, max_count=None):
         data = []
         try:
@@ -172,6 +194,7 @@ class BLNETDirect(object):
             for (family, socktype, proto, _, sockaddr) in available:
                 try:
                     self._socket = socket(family, socktype, proto)
+                    self._socket.settimeout(self.timeout)
                     self._socket.setsockopt(SOL_SOCKET, SO_LINGER, struct.pack('ii', 1, 0))
                     self._socket.connect(sockaddr)
                     break
@@ -203,12 +226,19 @@ class BLNETDirect(object):
                 data = b""
                 # get response until length or less than 32 bytes
                 while True:
-                    data += self._socket.recv(length)
-                    if len(data) <= 32 or len(data) >= length:
+                    chunk = self._socket.recv(length)
+                    data += chunk
+                    # an empty chunk means the BL-Net closed the connection
+                    if not chunk or len(data) <= 32 or len(data) >= length:
                         break
                 return data
             self._disconnect()
             raise ConnectionError("Error while querying command {}".format(command))
+        except TimeoutError as ex:
+            self._disconnect()
+            raise ConnectionError(
+                "BL-Net did not answer within {} seconds".format(self.timeout)
+            ) from ex
         except:
             self._disconnect()
             raise
@@ -321,6 +351,7 @@ class BLNETDirect(object):
         self._address = None
         self._disconnect()
 
+    @_exclusive
     def get_latest(self, max_retries=MAX_RETRYS, query_frames=None):
         """
         Fetch latest (current) data from the BLNet
